@@ -1,11 +1,34 @@
 /**
- * Dual-mode storage engine for ExcaliVault:
- * 1. Instant Browser Vault (IndexedDB `excalivault_v1`) — zero login, works offline & on GitHub Pages.
- * 2. Self-Hosted Cloud Mode (Cloudflare Workers + D1 + Google Drive `drive.file` API) — auto-detected
- *    when `/api/excalivault/status` responds on the same origin.
+ * Triple-mode storage engine for ExcaliVault:
+ * 1. `local`  — Instant Browser Storage (IndexedDB `excalivault_v2`), zero login, offline-ready.
+ * 2. `gdrive` — Direct Browser -> Google Drive (`drive.file` OAuth2 via Google Identity Services),
+ *               zero backend required (works directly on GitHub Pages or localhost).
+ * 3. `worker` — Self-Hosted Cloudflare Worker + D1 + AES-256-GCM Google Drive backend
+ *               (same-origin auto-detected or custom HTTPS Worker endpoint).
  */
 
+import {
+  connectDirectGoogleDrive,
+  disconnectDirectGoogleDrive,
+  gdriveArchiveBoard,
+  gdriveCreateSession,
+  gdriveCreateVaultFolder,
+  gdriveDeleteVaultItem,
+  gdriveGetSession,
+  gdriveGetVaultFileBlob,
+  gdriveListSessions,
+  gdriveListVaultFolder,
+  gdrivePutVaultFile,
+  gdriveRemoveSession,
+  gdriveRenameVaultItem,
+  gdriveSaveSession,
+  getDirectDriveStatus,
+  getSavedDriveClientId,
+  setSavedDriveClientId,
+} from './gdriveBrowser';
+
 export type VaultItemKind = 'folder' | 'pdf' | 'sheet' | 'image' | 'audio' | 'video' | 'excalidraw' | 'text' | 'file';
+export type StorageMode = 'local' | 'gdrive' | 'worker';
 
 export interface SessionMeta {
   id: string;
@@ -26,7 +49,7 @@ export interface SessionBundle {
 
 export interface VaultItem {
   id: string;
-  parentId: string; // 'root' for top-level folders inside the Vault
+  parentId: string;
   name: string;
   mimeType: string;
   kind: VaultItemKind;
@@ -37,14 +60,29 @@ export interface VaultItem {
 }
 
 export interface StorageBackendStatus {
-  mode: 'local' | 'cloud';
+  mode: StorageMode;
   driveConfigured: boolean;
   driveConnected: boolean;
+  tokenActive: boolean;
   driveEmail: string | null;
+  clientId: string;
+  workerUrl: string;
+  sameOriginWorker: boolean;
 }
 
-const DB_NAME = 'excalivault_v1';
+const DB_NAME = 'excalivault_v2';
 const DB_VER = 1;
+const PREF_MODE_KEY = 'ev.storage.mode';
+const WORKER_URL_KEY = 'ev.worker.url';
+const WORKER_KEY_SESSION = 'ev.worker.apiKey';
+
+export {
+  connectDirectGoogleDrive,
+  disconnectDirectGoogleDrive,
+  getDirectDriveStatus,
+  getSavedDriveClientId,
+  setSavedDriveClientId,
+};
 
 export function classifyVaultFile(name: string, mime: string): VaultItemKind {
   const m = (mime || '').toLowerCase();
@@ -64,22 +102,22 @@ function uid(prefix: string): string {
   return `${prefix}-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
 }
 
-// ---------------- Welcome Seed Scene (Pre-populated on first run) ----------------
-function buildWelcomeScene(): { elements: any[]; appState: Record<string, unknown> } {
+// ---------------- Paper & Ink Welcome Scene ----------------
+export function buildWelcomeScene(): { elements: any[]; appState: Record<string, unknown> } {
   const now = Date.now();
   const base = (id: string, extra: Record<string, unknown>) => ({
     id,
     angle: 0,
-    strokeColor: '#e8a33a',
-    backgroundColor: 'rgba(232,163,58,0.10)',
+    strokeColor: '#1c1b18',
+    backgroundColor: 'transparent',
     fillStyle: 'solid',
     strokeWidth: 2,
     strokeStyle: 'solid',
-    roughness: 0,
+    roughness: 1,
     opacity: 100,
     groupIds: [],
     frameId: null,
-    roundness: null,
+    roundness: { type: 3 },
     seed: Math.floor(Math.random() * 100000),
     version: 1,
     versionNonce: Math.floor(Math.random() * 100000),
@@ -92,59 +130,135 @@ function buildWelcomeScene(): { elements: any[]; appState: Record<string, unknow
   });
 
   return {
-    appState: { viewBackgroundColor: '#07090a', gridSize: 20 },
+    appState: { viewBackgroundColor: '#ffffff', gridSize: null },
     elements: [
-      base('ev-title', {
-        type: 'text', x: 120, y: 70, width: 560, height: 35,
-        strokeColor: '#d8d4c4', backgroundColor: 'transparent',
-        text: 'EXCALIVAULT // ARCHITECTURE WAR-ROOM',
-        fontSize: 26, fontFamily: 3, textAlign: 'left', verticalAlign: 'top',
-        originalText: 'EXCALIVAULT // ARCHITECTURE WAR-ROOM', lineHeight: 1.25,
+      base('ev-h1', {
+        type: 'text',
+        x: 110,
+        y: 68,
+        width: 560,
+        height: 36,
+        strokeColor: '#1c1b18',
+        text: 'ExcaliVault — Visual Notebook & File Folio',
+        fontSize: 28,
+        fontFamily: 1,
+        textAlign: 'left',
+        verticalAlign: 'top',
+        originalText: 'ExcaliVault — Visual Notebook & File Folio',
+        lineHeight: 1.25,
       }),
       base('ev-sub', {
-        type: 'text', x: 120, y: 112, width: 620, height: 22,
-        strokeColor: '#7d8378', backgroundColor: 'transparent',
-        text: 'Draw multi-board diagrams · Record Voice/Screen notes · Export PDFs to Folder Vault',
-        fontSize: 15, fontFamily: 3, textAlign: 'left', verticalAlign: 'top',
-        originalText: 'Draw multi-board diagrams · Record Voice/Screen notes · Export PDFs to Folder Vault', lineHeight: 1.25,
+        type: 'text',
+        x: 110,
+        y: 114,
+        width: 640,
+        height: 24,
+        strokeColor: '#5c5952',
+        text: 'Sketch systems, record voice or screen notes, and archive PDFs directly to Google Drive.',
+        fontSize: 16,
+        fontFamily: 2,
+        textAlign: 'left',
+        verticalAlign: 'top',
+        originalText: 'Sketch systems, record voice or screen notes, and archive PDFs directly to Google Drive.',
+        lineHeight: 1.35,
       }),
-      base('ev-b1', { type: 'rectangle', x: 120, y: 185, width: 220, height: 110 }),
+      base('ev-c1', {
+        type: 'rectangle',
+        x: 110,
+        y: 185,
+        width: 225,
+        height: 118,
+        strokeColor: '#2454c7',
+        backgroundColor: '#eef3ff',
+      }),
       base('ev-t1', {
-        type: 'text', x: 142, y: 215, width: 176, height: 50,
-        strokeColor: '#d8d4c4', backgroundColor: 'transparent',
-        text: '01 · ACTIVE CANVAS\nMulti-session boards',
-        fontSize: 16, fontFamily: 3, textAlign: 'center', verticalAlign: 'middle',
-        originalText: '01 · ACTIVE CANVAS\nMulti-session boards', lineHeight: 1.35,
+        type: 'text',
+        x: 132,
+        y: 215,
+        width: 182,
+        height: 58,
+        strokeColor: '#1c1b18',
+        text: 'Notebook Canvas\nMulti-page sketches',
+        fontSize: 17,
+        fontFamily: 1,
+        textAlign: 'center',
+        verticalAlign: 'middle',
+        originalText: 'Notebook Canvas\nMulti-page sketches',
+        lineHeight: 1.35,
       }),
-      base('ev-b2', {
-        type: 'rectangle', x: 410, y: 185, width: 220, height: 110,
-        strokeColor: '#63e27a', backgroundColor: 'rgba(99,226,122,0.10)',
+      base('ev-c2', {
+        type: 'rectangle',
+        x: 405,
+        y: 185,
+        width: 225,
+        height: 118,
+        strokeColor: '#1f7a4c',
+        backgroundColor: '#eaf6ef',
       }),
       base('ev-t2', {
-        type: 'text', x: 426, y: 215, width: 188, height: 50,
-        strokeColor: '#d8d4c4', backgroundColor: 'transparent',
-        text: '02 · NARRATION\nVoice & Screen Capture',
-        fontSize: 16, fontFamily: 3, textAlign: 'center', verticalAlign: 'middle',
-        originalText: '02 · NARRATION\nVoice & Screen Capture', lineHeight: 1.35,
+        type: 'text',
+        x: 424,
+        y: 215,
+        width: 188,
+        height: 58,
+        strokeColor: '#1c1b18',
+        text: 'Voice & Screen\nWalkthrough clips',
+        fontSize: 17,
+        fontFamily: 1,
+        textAlign: 'center',
+        verticalAlign: 'middle',
+        originalText: 'Voice & Screen\nWalkthrough clips',
+        lineHeight: 1.35,
       }),
-      base('ev-b3', {
-        type: 'rectangle', x: 700, y: 185, width: 230, height: 110,
-        strokeColor: '#7cc7e8', backgroundColor: 'rgba(124,199,232,0.10)',
+      base('ev-c3', {
+        type: 'rectangle',
+        x: 700,
+        y: 185,
+        width: 235,
+        height: 118,
+        strokeColor: '#7c4dff',
+        backgroundColor: '#f3efff',
       }),
       base('ev-t3', {
-        type: 'text', x: 716, y: 215, width: 198, height: 50,
-        strokeColor: '#d8d4c4', backgroundColor: 'transparent',
-        text: '03 · FOLDER VAULT\nPDF · Excel · Media',
-        fontSize: 16, fontFamily: 3, textAlign: 'center', verticalAlign: 'middle',
-        originalText: '03 · FOLDER VAULT\nPDF · Excel · Media', lineHeight: 1.35,
+        type: 'text',
+        x: 720,
+        y: 215,
+        width: 196,
+        height: 58,
+        strokeColor: '#1c1b18',
+        text: 'Google Drive Vault\nPDF, Excel & media',
+        fontSize: 17,
+        fontFamily: 1,
+        textAlign: 'center',
+        verticalAlign: 'middle',
+        originalText: 'Google Drive Vault\nPDF, Excel & media',
+        lineHeight: 1.35,
       }),
       base('ev-a1', {
-        type: 'arrow', x: 345, y: 240, width: 60, height: 0,
-        points: [[0, 0], [60, 0]], endArrowhead: 'arrow',
+        type: 'arrow',
+        x: 342,
+        y: 244,
+        width: 56,
+        height: 0,
+        strokeColor: '#2454c7',
+        points: [
+          [0, 0],
+          [56, 0],
+        ],
+        endArrowhead: 'arrow',
       }),
       base('ev-a2', {
-        type: 'arrow', x: 635, y: 240, width: 60, height: 0,
-        strokeColor: '#63e27a', points: [[0, 0], [60, 0]], endArrowhead: 'arrow',
+        type: 'arrow',
+        x: 637,
+        y: 244,
+        width: 56,
+        height: 0,
+        strokeColor: '#1f7a4c',
+        points: [
+          [0, 0],
+          [56, 0],
+        ],
+        endArrowhead: 'arrow',
       }),
     ],
   };
@@ -205,7 +319,7 @@ async function ensureSeeded(db: IDBDatabase): Promise<void> {
   const folder: IdbVaultRow = {
     id: folderId,
     parentId: 'root',
-    name: '01 · System Architecture',
+    name: 'System Architecture & Notes',
     mimeType: 'inode/directory',
     kind: 'folder',
     size: 0,
@@ -214,17 +328,17 @@ async function ensureSeeded(db: IDBDatabase): Promise<void> {
   };
 
   const sampleCsv =
-    'Module,Storage Engine,Offline Ready,Export Format,Security\n' +
-    'Active Canvas,IndexedDB / Cloudflare D1,Yes,.excalidraw + .pdf,Strict CSP\n' +
-    'Voice & Screen Notes,MediaRecorder Chunks,Yes,.webm / .mp4,Zero Token Exposure\n' +
-    'Folder Vault,Local Blob / Google Drive,Yes,PDF / XLSX / CSV,AES-256-GCM Vault\n';
+    'Layer,Storage Provider,Setup Needed,Sync Scope,Formats\n' +
+    'Browser Mode,IndexedDB (Offline),None — instant,This browser,.excalidraw + PDF\n' +
+    'Direct Google Drive,Google Drive REST v3,Paste OAuth Client ID,ExcaliVault Drive folder,PDF / XLSX / WebM\n' +
+    'Self-Hosted Worker,Cloudflare Workers + D1,Deploy worker/,24/7 Encrypted Refresh Token,All Vault files\n';
   const csvBlob = new Blob([sampleCsv], { type: 'text/csv' });
 
   const sampleMd =
-    '# ExcaliVault Architecture Notes\n\n' +
-    '- Draw diagrams on the **Canvas** tab and click **SAVE PDF TO VAULT** to archive crisp PDFs + editable `.excalidraw` snapshots here.\n' +
-    '- Drop any `.xlsx`, `.csv`, `.pdf`, image, or audio/video clip onto this folder to preview it inline.\n' +
-    '- Self-host the `worker/` directory on Cloudflare Workers + D1 to sync folders two-way with Google Drive.\n';
+    '# Welcome to ExcaliVault\n\n' +
+    '1. Sketch ideas on the **Canvas** view and click **Save snapshot** to store both a clean `.pdf` document and an editable `.excalidraw` file inside this notebook\'s folder.\n' +
+    '2. Record **Voice notes** or **Screen clips** while walking through a diagram — clips land automatically in the active notebook folder.\n' +
+    '3. Click **Cloud sync** in the bottom-left sidebar at any time to connect your own **Google Drive** directly from the browser (no server needed) or link a self-hosted Cloudflare Worker.\n';
   const mdBlob = new Blob([sampleMd], { type: 'text/markdown' });
 
   await idbTx(db, 'vault', 'readwrite', (s) => s.put(folder));
@@ -232,7 +346,7 @@ async function ensureSeeded(db: IDBDatabase): Promise<void> {
     s.put({
       id: 'fil-sample-csv',
       parentId: folderId,
-      name: 'Feature-Matrix.csv',
+      name: 'Storage-Comparison.csv',
       mimeType: 'text/csv',
       kind: 'sheet',
       size: csvBlob.size,
@@ -244,7 +358,7 @@ async function ensureSeeded(db: IDBDatabase): Promise<void> {
     s.put({
       id: 'fil-sample-md',
       parentId: folderId,
-      name: 'Architecture-Notes.md',
+      name: 'Field-Guide.md',
       mimeType: 'text/markdown',
       kind: 'text',
       size: mdBlob.size,
@@ -255,7 +369,7 @@ async function ensureSeeded(db: IDBDatabase): Promise<void> {
 
   const welcome: IdbSessionRow = {
     id: sessionId,
-    title: '01 · System Architecture',
+    title: 'System Architecture & Notes',
     version: 1,
     folderId,
     vaultSavedAt: null,
@@ -267,36 +381,177 @@ async function ensureSeeded(db: IDBDatabase): Promise<void> {
   await idbTx(db, 'sessions', 'readwrite', (s) => s.put(welcome));
 }
 
-// ---------------- Unified Storage Client ----------------
-let cachedMode: StorageBackendStatus | null = null;
+// ---------------- Worker Endpoint Configuration ----------------
+export function getSavedWorkerUrl(): string {
+  return (localStorage.getItem(WORKER_URL_KEY) || '').trim();
+}
 
-export async function getBackendStatus(force = false): Promise<StorageBackendStatus> {
-  if (cachedMode && !force) return cachedMode;
+export function getSavedWorkerApiKey(): string {
+  return (sessionStorage.getItem(WORKER_KEY_SESSION) || '').trim();
+}
+
+export function configureWorkerEndpoint(rawUrl: string, apiKey = ''): string {
+  const clean = rawUrl.trim().replace(/\/+$/, '');
+  if (!clean) {
+    localStorage.removeItem(WORKER_URL_KEY);
+    sessionStorage.removeItem(WORKER_KEY_SESSION);
+    cachedStatus = null;
+    return '';
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error('Enter a valid Worker URL starting with https:// (or http://localhost for local dev).');
+  }
+  const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol !== 'https:' && !(isLocal && parsed.protocol === 'http:')) {
+    throw new Error('Worker URL must use HTTPS.');
+  }
+  const originAndPath = `${parsed.origin}${parsed.pathname === '/' ? '' : parsed.pathname}`;
+  localStorage.setItem(WORKER_URL_KEY, originAndPath);
+  if (apiKey.trim()) sessionStorage.setItem(WORKER_KEY_SESSION, apiKey.trim());
+  else sessionStorage.removeItem(WORKER_KEY_SESSION);
+  cachedStatus = null;
+  return originAndPath;
+}
+
+export function setPreferredStorageMode(mode: StorageMode): void {
+  localStorage.setItem(PREF_MODE_KEY, mode);
+  cachedStatus = null;
+}
+
+export function getPreferredStorageMode(): StorageMode | null {
+  const m = localStorage.getItem(PREF_MODE_KEY);
+  return m === 'local' || m === 'gdrive' || m === 'worker' ? m : null;
+}
+
+// ---------------- Backend Status Resolution ----------------
+let cachedStatus: StorageBackendStatus | null = null;
+
+async function probeWorker(baseUrl: string): Promise<{ ok: boolean; configured: boolean; connected: boolean; email: string | null }> {
   try {
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 1400);
-    const res = await fetch('/api/excalivault/status', { signal: ctrl.signal, headers: { Accept: 'application/json' } });
+    const timer = window.setTimeout(() => ctrl.abort(), 1800);
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    const key = getSavedWorkerApiKey();
+    if (key) headers['Authorization'] = `Bearer ${key}`;
+    const res = await fetch(`${baseUrl}/api/excalivault/status`, {
+      signal: ctrl.signal,
+      headers,
+      credentials: baseUrl ? 'omit' : 'same-origin',
+    });
     window.clearTimeout(timer);
     if (res.ok && (res.headers.get('Content-Type') || '').includes('application/json')) {
       const d = await res.json();
-      if (d && d.mode === 'cloud') {
-        cachedMode = {
-          mode: 'cloud',
-          driveConfigured: Boolean(d.drive?.configured),
-          driveConnected: Boolean(d.drive?.connected),
-          driveEmail: d.drive?.email || null,
+      if (d && (d.mode === 'worker' || d.mode === 'cloud')) {
+        return {
+          ok: true,
+          configured: Boolean(d.drive?.configured),
+          connected: Boolean(d.drive?.connected),
+          email: d.drive?.email || null,
         };
-        return cachedMode;
       }
     }
   } catch {
-    /* static hosting (GitHub Pages / local Vite) -> Instant Browser Vault */
+    /* unreachable */
   }
-  cachedMode = { mode: 'local', driveConfigured: false, driveConnected: false, driveEmail: null };
-  return cachedMode;
+  return { ok: false, configured: false, connected: false, email: null };
 }
 
-async function cloudJson<T = any>(path: string, opts: { method?: string; body?: unknown; raw?: Blob; contentType?: string } = {}): Promise<T> {
+export async function getBackendStatus(force = false): Promise<StorageBackendStatus> {
+  if (cachedStatus && !force) return cachedStatus;
+
+  const pref = getPreferredStorageMode();
+  const direct = getDirectDriveStatus();
+  const customWorkerUrl = getSavedWorkerUrl();
+
+  // 1. If user explicitly chose Direct Browser Google Drive and has an active token:
+  if (pref === 'gdrive' && direct.clientId) {
+    cachedStatus = {
+      mode: direct.tokenActive ? 'gdrive' : 'local',
+      driveConfigured: true,
+      driveConnected: direct.tokenActive,
+      tokenActive: direct.tokenActive,
+      driveEmail: direct.email,
+      clientId: direct.clientId,
+      workerUrl: customWorkerUrl,
+      sameOriginWorker: false,
+    };
+    return cachedStatus;
+  }
+
+  // 2. If user configured a custom Worker URL (or chose 'worker'), probe it:
+  if (pref === 'worker' && customWorkerUrl) {
+    const p = await probeWorker(customWorkerUrl);
+    if (p.ok) {
+      cachedStatus = {
+        mode: 'worker',
+        driveConfigured: p.configured,
+        driveConnected: p.connected,
+        tokenActive: p.connected,
+        driveEmail: p.email,
+        clientId: direct.clientId,
+        workerUrl: customWorkerUrl,
+        sameOriginWorker: false,
+      };
+      return cachedStatus;
+    }
+  }
+
+  // 3. Auto-detect same-origin Cloudflare Worker unless user explicitly picked 'local':
+  if (pref !== 'local') {
+    const sameOrigin = await probeWorker('');
+    if (sameOrigin.ok) {
+      cachedStatus = {
+        mode: 'worker',
+        driveConfigured: sameOrigin.configured,
+        driveConnected: sameOrigin.connected,
+        tokenActive: sameOrigin.connected,
+        driveEmail: sameOrigin.email,
+        clientId: direct.clientId,
+        workerUrl: '',
+        sameOriginWorker: true,
+      };
+      return cachedStatus;
+    }
+  }
+
+  cachedStatus = {
+    mode: 'local',
+    driveConfigured: Boolean(direct.clientId),
+    driveConnected: false,
+    tokenActive: false,
+    driveEmail: direct.email,
+    clientId: direct.clientId,
+    workerUrl: customWorkerUrl,
+    sameOriginWorker: false,
+  };
+  return cachedStatus;
+}
+
+export function getWorkerOAuthStartUrl(): string {
+  const base = getSavedWorkerUrl();
+  const returnTo = window.location.href.split('#')[0];
+  return `${base}/api/excalivault/drive/auth/start?returnTo=${encodeURIComponent(returnTo)}`;
+}
+
+async function workerFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const base = getSavedWorkerUrl();
+  const headers = new Headers(init.headers || {});
+  const key = getSavedWorkerApiKey();
+  if (key) headers.set('Authorization', `Bearer ${key}`);
+  return fetch(`${base}${path}`, {
+    ...init,
+    headers,
+    credentials: base ? 'omit' : 'same-origin',
+  });
+}
+
+async function workerJson<T = any>(
+  path: string,
+  opts: { method?: string; body?: unknown; raw?: Blob; contentType?: string } = {}
+): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   let body: BodyInit | undefined;
   if (opts.raw !== undefined) {
@@ -306,16 +561,32 @@ async function cloudJson<T = any>(path: string, opts: { method?: string; body?: 
     body = JSON.stringify(opts.body);
     headers['Content-Type'] = 'application/json';
   }
-  const res = await fetch(path, { method: opts.method || 'GET', credentials: 'same-origin', headers, body });
+  const res = await workerFetch(path, { method: opts.method || 'GET', headers, body });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Cloud request failed (${res.status})`);
+  if (!res.ok) throw new Error(data.error || `Worker request failed (${res.status})`);
   return data as T;
 }
 
+export async function disconnectWorkerDrive(): Promise<void> {
+  await workerJson('/api/excalivault/drive/disconnect', { method: 'POST' });
+  cachedStatus = null;
+}
+
+// ---------------- Unified Notebook / Session Operations ----------------
 export async function listSessions(): Promise<SessionMeta[]> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    const r = await cloudJson<{ sessions: SessionMeta[] }>('/api/excalivault/sessions');
+  if (st.mode === 'gdrive') {
+    return await gdriveListSessions(buildWelcomeScene);
+  }
+  if (st.mode === 'worker') {
+    const r = await workerJson<{ sessions: SessionMeta[] }>('/api/excalivault/sessions');
+    if (r.sessions.length === 0) {
+      const created = await workerJson<{ session: SessionMeta }>('/api/excalivault/sessions', {
+        method: 'POST',
+        body: { title: 'System Architecture & Notes', scene: buildWelcomeScene() },
+      });
+      return [created.session];
+    }
     return r.sessions;
   }
   const db = await openIdb();
@@ -340,13 +611,13 @@ export async function listSessions(): Promise<SessionMeta[]> {
 
 export async function getSession(id: string): Promise<SessionBundle> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    return await cloudJson<SessionBundle>(`/api/excalivault/sessions/${encodeURIComponent(id)}`);
-  }
+  if (st.mode === 'gdrive') return await gdriveGetSession(id);
+  if (st.mode === 'worker') return await workerJson<SessionBundle>(`/api/excalivault/sessions/${encodeURIComponent(id)}`);
+
   const db = await openIdb();
   await ensureSeeded(db);
   const row = await idbTx<IdbSessionRow | undefined>(db, 'sessions', 'readonly', (s) => s.get(id));
-  if (!row) throw new Error('Session not found.');
+  if (!row) throw new Error('Notebook not found.');
   const vaultRows = await idbTx<IdbVaultRow[]>(db, 'vault', 'readonly', (s) => s.getAll());
   return {
     session: {
@@ -364,10 +635,15 @@ export async function getSession(id: string): Promise<SessionBundle> {
   };
 }
 
-export async function createSession(title: string): Promise<SessionMeta> {
+export async function createSession(title: string, bgColor = '#ffffff'): Promise<SessionMeta> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    const r = await cloudJson<{ session: SessionMeta }>('/api/excalivault/sessions', { method: 'POST', body: { title } });
+  const blankScene = { elements: [], appState: { viewBackgroundColor: bgColor, gridSize: null } };
+  if (st.mode === 'gdrive') return await gdriveCreateSession(title, blankScene);
+  if (st.mode === 'worker') {
+    const r = await workerJson<{ session: SessionMeta }>('/api/excalivault/sessions', {
+      method: 'POST',
+      body: { title, scene: blankScene },
+    });
     return r.session;
   }
   const db = await openIdb();
@@ -390,7 +666,7 @@ export async function createSession(title: string): Promise<SessionMeta> {
     version: 1,
     folderId,
     vaultSavedAt: null,
-    scene: { elements: [], appState: { viewBackgroundColor: '#07090a', gridSize: 20 } },
+    scene: blankScene,
     files: {},
     createdAt: iso,
     updatedAt: iso,
@@ -405,12 +681,13 @@ export async function saveSession(
   patch: { title?: string; scene?: { elements: any[]; appState?: Record<string, unknown> }; files?: Record<string, any> }
 ): Promise<{ version: number; title: string }> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    return await cloudJson(`/api/excalivault/sessions/${encodeURIComponent(id)}`, { method: 'PUT', body: patch });
+  if (st.mode === 'gdrive') return await gdriveSaveSession(id, patch);
+  if (st.mode === 'worker') {
+    return await workerJson(`/api/excalivault/sessions/${encodeURIComponent(id)}`, { method: 'PUT', body: patch });
   }
   const db = await openIdb();
   const row = await idbTx<IdbSessionRow | undefined>(db, 'sessions', 'readonly', (s) => s.get(id));
-  if (!row) throw new Error('Session not found.');
+  if (!row) throw new Error('Notebook not found.');
   const iso = new Date().toISOString();
   if (patch.title !== undefined && patch.title.trim()) {
     row.title = patch.title.trim();
@@ -421,8 +698,8 @@ export async function saveSession(
       await idbTx(db, 'vault', 'readwrite', (s) => s.put(fld));
     }
   }
-  if (patch.scene !== undefined) row.scene = patch.scene;
-  if (patch.files !== undefined) row.files = { ...row.files, ...patch.files };
+  if (patch.scene) row.scene = patch.scene;
+  if (patch.files) row.files = { ...row.files, ...patch.files };
   row.version += 1;
   row.updatedAt = iso;
   await idbTx(db, 'sessions', 'readwrite', (s) => s.put(row));
@@ -431,59 +708,48 @@ export async function saveSession(
 
 export async function removeSession(id: string): Promise<void> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    await cloudJson(`/api/excalivault/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (st.mode === 'gdrive') {
+    await gdriveRemoveSession(id);
+    return;
+  }
+  if (st.mode === 'worker') {
+    await workerJson(`/api/excalivault/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
     return;
   }
   const db = await openIdb();
+  const row = await idbTx<IdbSessionRow | undefined>(db, 'sessions', 'readonly', (s) => s.get(id));
   await idbTx(db, 'sessions', 'readwrite', (s) => s.delete(id));
+  if (row?.folderId) await deleteLocalVaultTree(db, row.folderId);
 }
 
-/** Saves (or overwrites in-place) the session's PDF + .excalidraw snapshot inside its Vault folder. */
 export async function archiveBoardToVault(
   sessionId: string,
-  pdfBytes: Uint8Array,
+  pdfBlob: Blob,
   excalidrawJson: string
 ): Promise<{ folderId: string; pdfItemId: string }> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    const r1 = await cloudJson<{ folderId: string; itemId: string }>(
+  if (st.mode === 'gdrive') {
+    return await gdriveArchiveBoard(sessionId, pdfBlob, excalidrawJson);
+  }
+  if (st.mode === 'worker') {
+    const pdfRes = await workerJson<{ folderId: string; itemId: string }>(
       `/api/excalivault/sessions/${encodeURIComponent(sessionId)}/archive/pdf`,
-      { method: 'PUT', raw: new Blob([pdfBytes], { type: 'application/pdf' }), contentType: 'application/pdf' }
+      { method: 'PUT', raw: pdfBlob, contentType: 'application/pdf' }
     );
-    await cloudJson(`/api/excalivault/sessions/${encodeURIComponent(sessionId)}/archive/scene`, {
+    await workerJson(`/api/excalivault/sessions/${encodeURIComponent(sessionId)}/archive/scene`, {
       method: 'PUT',
       raw: new Blob([excalidrawJson], { type: 'application/json' }),
       contentType: 'application/json',
     });
-    return { folderId: r1.folderId, pdfItemId: r1.itemId };
+    return { folderId: pdfRes.folderId, pdfItemId: pdfRes.itemId };
   }
 
   const db = await openIdb();
   const row = await idbTx<IdbSessionRow | undefined>(db, 'sessions', 'readonly', (s) => s.get(sessionId));
-  if (!row) throw new Error('Session not found.');
+  if (!row) throw new Error('Notebook not found.');
   const iso = new Date().toISOString();
-
-  // Ensure session folder exists
-  const existingFld = await idbTx<IdbVaultRow | undefined>(db, 'vault', 'readonly', (s) => s.get(row.folderId));
-  if (!existingFld) {
-    await idbTx(db, 'vault', 'readwrite', (s) =>
-      s.put({
-        id: row.folderId,
-        parentId: 'root',
-        name: row.title,
-        mimeType: 'inode/directory',
-        kind: 'folder',
-        size: 0,
-        sessionId: row.id,
-        updatedAt: iso,
-      } satisfies IdbVaultRow)
-    );
-  }
-
   const pdfId = `pdf-${row.id}`;
-  const jsonId = `drw-${row.id}`;
-  const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
+  const jsonId = `scn-${row.id}`;
   const jsonBlob = new Blob([excalidrawJson], { type: 'application/json' });
 
   await idbTx(db, 'vault', 'readwrite', (s) =>
@@ -518,25 +784,34 @@ export async function archiveBoardToVault(
   return { folderId: row.folderId, pdfItemId: pdfId };
 }
 
-// ---------------- Folder Vault Operations ----------------
+// ---------------- Unified Folder Vault Operations ----------------
 export async function listVaultFolder(parentId = 'root'): Promise<{
   trail: { id: string; name: string }[];
   items: VaultItem[];
   totalFiles: number;
 }> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    return await cloudJson(`/api/excalivault/vault?parentId=${encodeURIComponent(parentId)}`);
+  if (st.mode === 'gdrive') return await gdriveListVaultFolder(parentId);
+  if (st.mode === 'worker') {
+    if (!st.driveConnected) {
+      return { trail: [{ id: 'root', name: 'ExcaliVault' }], items: [], totalFiles: 0 };
+    }
+    return await workerJson(`/api/excalivault/vault?parentId=${encodeURIComponent(parentId)}`);
   }
+
   const db = await openIdb();
   await ensureSeeded(db);
   const all = await idbTx<IdbVaultRow[]>(db, 'vault', 'readonly', (s) => s.getAll());
   const byId = new Map(all.map((x) => [x.id, x]));
 
-  const trail: { id: string; name: string }[] = [{ id: 'root', name: 'EXCALIVAULT' }];
-  if (parentId !== 'root') {
+  const trail: { id: string; name: string }[] = [{ id: 'root', name: 'Vault' }];
+  let effectiveParent = parentId;
+  if (parentId !== 'root' && !byId.has(parentId)) {
+    effectiveParent = 'root';
+  }
+  if (effectiveParent !== 'root') {
     const chain: { id: string; name: string }[] = [];
-    let cur = byId.get(parentId);
+    let cur = byId.get(effectiveParent);
     let guard = 0;
     while (cur && guard++ < 12) {
       chain.push({ id: cur.id, name: cur.name });
@@ -547,7 +822,7 @@ export async function listVaultFolder(parentId = 'root'): Promise<{
   }
 
   const items = all
-    .filter((x) => x.parentId === parentId)
+    .filter((x) => x.parentId === effectiveParent)
     .sort((a, b) => {
       if ((a.kind === 'folder') !== (b.kind === 'folder')) return a.kind === 'folder' ? -1 : 1;
       return b.updatedAt.localeCompare(a.updatedAt);
@@ -560,8 +835,9 @@ export async function listVaultFolder(parentId = 'root'): Promise<{
 
 export async function createVaultFolder(parentId: string, name: string): Promise<VaultItem> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    const r = await cloudJson<{ item: VaultItem }>('/api/excalivault/vault/folders', {
+  if (st.mode === 'gdrive') return await gdriveCreateVaultFolder(parentId, name);
+  if (st.mode === 'worker') {
+    const r = await workerJson<{ item: VaultItem }>('/api/excalivault/vault/folders', {
       method: 'POST',
       body: { parentId, name },
     });
@@ -590,14 +866,15 @@ export async function putVaultFile(
 ): Promise<VaultItem> {
   const st = await getBackendStatus();
   const mime = blob.type || 'application/octet-stream';
-  if (st.mode === 'cloud') {
+  if (st.mode === 'gdrive') return await gdrivePutVaultFile(parentId, name, blob, extra);
+  if (st.mode === 'worker') {
     const qs = new URLSearchParams({
       parentId,
       name,
       durationMs: String(extra.durationMs || 0),
       sessionId: extra.sessionId || '',
     });
-    const r = await cloudJson<{ item: VaultItem }>(`/api/excalivault/vault/upload?${qs.toString()}`, {
+    const r = await workerJson<{ item: VaultItem }>(`/api/excalivault/vault/upload?${qs.toString()}`, {
       method: 'PUT',
       raw: blob,
       contentType: mime,
@@ -625,10 +902,9 @@ export async function putVaultFile(
 
 export async function getVaultFileBlob(itemId: string): Promise<Blob> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    const res = await fetch(`/api/excalivault/vault/files/${encodeURIComponent(itemId)}/content`, {
-      credentials: 'same-origin',
-    });
+  if (st.mode === 'gdrive') return await gdriveGetVaultFileBlob(itemId);
+  if (st.mode === 'worker') {
+    const res = await workerFetch(`/api/excalivault/vault/files/${encodeURIComponent(itemId)}/content`);
     if (!res.ok) throw new Error(`Download failed (${res.status})`);
     return await res.blob();
   }
@@ -640,8 +916,9 @@ export async function getVaultFileBlob(itemId: string): Promise<Blob> {
 
 export async function renameVaultItem(itemId: string, name: string): Promise<void> {
   const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    await cloudJson(`/api/excalivault/vault/files/${encodeURIComponent(itemId)}`, {
+  if (st.mode === 'gdrive') return await gdriveRenameVaultItem(itemId, name);
+  if (st.mode === 'worker') {
+    await workerJson(`/api/excalivault/vault/files/${encodeURIComponent(itemId)}`, {
       method: 'PATCH',
       body: { name },
     });
@@ -656,13 +933,7 @@ export async function renameVaultItem(itemId: string, name: string): Promise<voi
   await idbTx(db, 'vault', 'readwrite', (s) => s.put(row));
 }
 
-export async function deleteVaultItem(itemId: string): Promise<void> {
-  const st = await getBackendStatus();
-  if (st.mode === 'cloud') {
-    await cloudJson(`/api/excalivault/vault/files/${encodeURIComponent(itemId)}`, { method: 'DELETE' });
-    return;
-  }
-  const db = await openIdb();
+async function deleteLocalVaultTree(db: IDBDatabase, itemId: string): Promise<void> {
   const all = await idbTx<IdbVaultRow[]>(db, 'vault', 'readonly', (s) => s.getAll());
   const toDelete = new Set<string>([itemId]);
   let added = true;
@@ -680,20 +951,66 @@ export async function deleteVaultItem(itemId: string): Promise<void> {
   }
 }
 
+export async function deleteVaultItem(itemId: string): Promise<void> {
+  const st = await getBackendStatus();
+  if (st.mode === 'gdrive') return await gdriveDeleteVaultItem(itemId);
+  if (st.mode === 'worker') {
+    await workerJson(`/api/excalivault/vault/files/${encodeURIComponent(itemId)}`, { method: 'DELETE' });
+    return;
+  }
+  const db = await openIdb();
+  await deleteLocalVaultTree(db, itemId);
+}
+
 export async function listSessionRecordings(folderId: string): Promise<VaultItem[]> {
-  const { items } = await listVaultFolder(folderId);
-  return items.filter((x) => x.kind === 'audio' || x.kind === 'video');
+  if (!folderId || folderId === 'root') return [];
+  try {
+    const { items } = await listVaultFolder(folderId);
+    return items.filter((x) => x.kind === 'audio' || x.kind === 'video');
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Copies all local IndexedDB notebooks & their Vault files up to the currently connected Cloud backend
+ * (either Direct Browser Google Drive or Self-Hosted Cloudflare Worker).
+ */
+export async function syncLocalNotebooksToCloud(): Promise<number> {
+  const st = await getBackendStatus(true);
+  if (st.mode === 'local') throw new Error('Connect Google Drive or a Cloud Worker first.');
+
+  const db = await openIdb();
+  const localSessions = await idbTx<IdbSessionRow[]>(db, 'sessions', 'readonly', (s) => s.getAll());
+  const localVault = await idbTx<IdbVaultRow[]>(db, 'vault', 'readonly', (s) => s.getAll());
+  let pushed = 0;
+
+  for (const loc of localSessions) {
+    const created = await createSession(loc.title);
+    await saveSession(created.id, { scene: loc.scene, files: loc.files });
+    if (created.folderId && created.folderId !== 'root') {
+      const children = localVault.filter((v) => v.parentId === loc.folderId && v.kind !== 'folder' && v.blob);
+      for (const file of children) {
+        await putVaultFile(created.folderId, file.name, file.blob!, {
+          durationMs: file.durationMs,
+          sessionId: created.id,
+        }).catch(() => {});
+      }
+    }
+    pushed++;
+  }
+  return pushed;
 }
 
 export async function exportWorkspaceBackupJson(): Promise<string> {
   const db = await openIdb();
   const sessions = await idbTx<IdbSessionRow[]>(db, 'sessions', 'readonly', (s) => s.getAll());
-  return JSON.stringify({ app: 'ExcaliVault', version: 1, exportedAt: new Date().toISOString(), sessions }, null, 2);
+  return JSON.stringify({ app: 'ExcaliVault', version: 2, exportedAt: new Date().toISOString(), sessions }, null, 2);
 }
 
 export async function importWorkspaceBackupJson(rawJson: string): Promise<number> {
   const parsed = JSON.parse(rawJson);
-  if (!parsed || !Array.isArray(parsed.sessions)) throw new Error('Invalid ExcaliVault backup JSON.');
+  if (!parsed || !Array.isArray(parsed.sessions)) throw new Error('Invalid ExcaliVault backup file.');
   const db = await openIdb();
   let count = 0;
   for (const s of parsed.sessions) {

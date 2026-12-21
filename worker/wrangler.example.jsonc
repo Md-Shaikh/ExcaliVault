@@ -18,9 +18,13 @@
     }
   ],
   "vars": {
-    // Optional: set Cloudflare Zero Trust Access team domain + AUD to lock down your self-hosted instance
-    "CF_ACCESS_TEAM_DOMAIN": "",
-    "CF_ACCESS_AUD": ""
+    // Optional: comma-separated frontend origins allowed via CORS if frontend is hosted separately (e.g. GitHub Pages)
+    "ALLOWED_ORIGIN": ""
+    // Secrets to upload via `npx wrangler secret put <NAME>`:
+    // - GOOGLE_CLIENT_ID
+    // - GOOGLE_CLIENT_SECRET
+    // - TOKEN_ENC_KEY (32-byte base64 AES-256-GCM key)
+    // - WORKER_API_KEY (optional Bearer key when calling from an external frontend)
   },
   "observability": {
     "enabled": true
