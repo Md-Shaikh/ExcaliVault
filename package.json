@@ -1,0 +1,30 @@
+{
+  "name": "excalivault",
+  "version": "1.0.0",
+  "description": "Multi-session Excalidraw war-room with voice/screen narration, instant PDF export, and a built-in folder vault (IndexedDB local mode + self-hosted Cloudflare D1 & Google Drive edition).",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Md-Shaikh/ExcaliVault.git"
+  },
+  "homepage": "https://md-shaikh.github.io/ExcaliVault/",
+  "scripts": {
+    "copy-fonts": "node scripts/copy-fonts.mjs",
+    "dev": "node scripts/copy-fonts.mjs && vite",
+    "build": "node scripts/copy-fonts.mjs && tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@excalidraw/excalidraw": "0.18.1",
+    "react": "19.1.0",
+    "react-dom": "19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.4",
+    "@types/react-dom": "19.1.5",
+    "@vitejs/plugin-react": "4.4.1",
+    "typescript": "5.8.3",
+    "vite": "6.3.5"
+  }
+}

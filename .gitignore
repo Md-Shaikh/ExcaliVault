@@ -1,0 +1,8 @@
+node_modules/
+dist/
+public/fonts/
+.wrangler/
+.dev.vars
+worker/wrangler.jsonc
+*.tsbuildinfo
+.DS_Store
