@@ -417,36 +417,37 @@ a:focus-visible {
 
 /* Top Document Toolbar */
 .nb-topbar {
-  min-height: 54px;
-  padding: 8px 16px;
+  min-height: 52px;
+  padding: 7px 14px;
   border-bottom: 1px solid var(--line);
   background: var(--paper);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
 .nb-top-left {
   display: flex;
   align-items: center;
-  gap: 10px;
-  flex: 1;
-  min-width: 200px;
+  gap: 8px;
+  flex: 1 1 210px;
+  min-width: 0;
 }
 
 .nb-title-input {
-  flex: 1;
-  min-width: 140px;
+  flex: 0 1 300px;
+  min-width: 110px;
   border: 1px solid transparent;
   background: transparent;
   border-radius: var(--r-sm);
   padding: 4px 8px;
   font-family: var(--serif);
-  font-size: 20px;
+  font-size: 19px;
   font-weight: 500;
   color: var(--ink);
+  text-overflow: ellipsis;
 }
 
 .nb-title-input:hover {

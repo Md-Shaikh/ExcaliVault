@@ -70,7 +70,7 @@ export interface StorageBackendStatus {
   sameOriginWorker: boolean;
 }
 
-const DB_NAME = 'excalivault_v2';
+const DB_NAME = 'excalivault_v3';
 const DB_VER = 1;
 const PREF_MODE_KEY = 'ev.storage.mode';
 const WORKER_URL_KEY = 'ev.worker.url';
@@ -136,8 +136,8 @@ export function buildWelcomeScene(): { elements: any[]; appState: Record<string,
         type: 'text',
         x: 110,
         y: 68,
-        width: 560,
-        height: 36,
+        width: 760,
+        height: 40,
         strokeColor: '#1c1b18',
         text: 'ExcaliVault — Visual Notebook & File Folio',
         fontSize: 28,
@@ -499,8 +499,9 @@ export async function getBackendStatus(force = false): Promise<StorageBackendSta
     }
   }
 
-  // 3. Auto-detect same-origin Cloudflare Worker unless user explicitly picked 'local':
-  if (pref !== 'local') {
+  // 3. Auto-detect same-origin Cloudflare Worker unless on static *.github.io or user picked 'local':
+  const isStaticGhPages = typeof window !== 'undefined' && window.location.hostname.endsWith('.github.io');
+  if (pref !== 'local' && !isStaticGhPages) {
     const sameOrigin = await probeWorker('');
     if (sameOrigin.ok) {
       cachedStatus = {
